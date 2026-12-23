@@ -1,7 +1,7 @@
 /* App do operador: lê o QR da máquina, faz o checklist e envia para a planilha.
    Tudo é guardado no celular antes de enviar; nada se perde sem internet. */
 'use strict';
-const VERSAO = '1.0';
+const VERSAO = '1.1';
 const $ = id => document.getElementById(id);
 
 /* ---------- Dados guardados no celular ---------- */
@@ -134,7 +134,7 @@ async function sincronizar() {
   if (S.fila.length && !S.erroEnvio) return;
   try {
     await baixarListas();
-    if (atual === telaInicio && !operadorValido()) inicio();
+    if (atual === telaBloqueada || (atual === telaInicio && (motivoBloqueio() || !operadorValido()))) inicio();
   } catch (e) { if (!e.rede) { S.erroEnvio = e.message; pintarPendentes(); } }
 }
 
@@ -254,10 +254,36 @@ function escolher(nome) {
   inicio();
 }
 
+/* ---------- Licença ---------- */
+/** Motivo para não abrir checklists novos, ou vazio quando a licença vale. Funciona também sem internet. */
+function motivoBloqueio() {
+  const l = S.cfg.licenca;
+  if (!l) return 'O checklist ainda não tem licença.';
+  if (l.estado !== 'ativa') return l.texto;
+  return Date.now() > l.fim ? 'A licença venceu em ' + new Date(l.fim).toLocaleDateString('pt-BR') + '.' : '';
+}
+function avisoLicenca() {
+  const l = S.cfg.licenca, dias = Math.floor((l.fim - Date.now()) / 864e5);
+  if (dias > l.avisar) return null;
+  return el('p', { class: 'erro' }, 'A licença vence ' + (dias > 1 ? 'em ' + dias + ' dias' : dias === 1 ? 'amanhã' : 'hoje') + '. Avise o escritório.');
+}
+function telaBloqueada() {
+  titulo('Checklist da Frota');
+  const msg = el('p', { class: 'dica' });
+  return [el('div', { class: 'parada' }, motivoBloqueio()),
+    el('h2', {}, 'O checklist está parado'),
+    el('p', {}, 'Avise o escritório. Confira também se a data do celular está certa.'),
+    S.fila.length ? el('p', {}, 'Os checklists que já estão neste celular não foram perdidos.') : null,
+    botao('Tentar de novo', async () => {
+      msg.textContent = 'Aguarde…';
+      try { await enviarFila(); await baixarListas(); inicio(); } catch (e) { msg.textContent = e.message; }
+    }, 'cheio'), msg];
+}
+
 /* ---------- Início ---------- */
 function inicio() {
   R = null; trilha = []; atual = null; telaFim.pintar = null;
-  mostrar(!S.acesso || !S.cfg ? telaInstalar : operadorValido() ? telaInicio : telaOperador);
+  mostrar(!S.acesso || !S.cfg ? telaInstalar : motivoBloqueio() ? telaBloqueada : operadorValido() ? telaInicio : telaOperador);
 }
 function telaInicio() {
   titulo('Checklist da Frota');
@@ -266,7 +292,7 @@ function telaInicio() {
   return [
     el('div', { class: 'cartao quem' }, el('div', {}, 'Operador', el('b', {}, S.oper.nome)),
       botao('Não sou eu', () => mostrar(telaOperador), 'fraco')),
-    el('h2', {}, 'Aponte para o QR da máquina'), caixa,
+    avisoLicenca(), el('h2', {}, 'Aponte para o QR da máquina'), caixa,
     botao('QR estragado? Digite a frota', () => mostrar(telaDigitar), 'fraco')
   ];
 }
@@ -275,6 +301,7 @@ const acharFrota = n => S.cfg.frotas.find(f => f[0] === n);
 function abrirMaquina(n) {
   const f = acharFrota(n);
   if (!f) return 'A frota ' + n + ' não está cadastrada. Avise o escritório.';
+  if (f[5]) return 'A frota ' + n + ' está fora do limite do contrato. Avise o escritório.';
   if (f[2]) return 'A frota ' + n + ' é um implemento. Leia o QR do trator.';
   if (!S.cfg.categorias.some(c => c.nome === f[1])) return 'A frota ' + n + ' está sem categoria. Avise o escritório.';
   R = { frota: n, categoria: f[1], descricao: f[4], cat: S.cfg.categorias.find(c => c.nome === f[1]) };
@@ -558,7 +585,7 @@ function telaMenu() {
   titulo('Menu');
   const msg = el('p', { class: 'dica' });
   return [
-    botao('Trocar o operador', () => { if (S.cfg) mostrar(telaOperador); }),
+    botao('Trocar o operador', () => { if (motivoBloqueio()) inicio(); else mostrar(telaOperador); }),
     botao('Enviar e atualizar agora', async () => {
       msg.textContent = 'Aguarde…';
       try {
@@ -582,7 +609,7 @@ addEventListener('popstate', () => { history.pushState(1, ''); if (atual !== tel
 
 function conferirTurno() {
   if (!S.cfg || document.hidden) return;
-  if (atual === telaInicio && !operadorValido()) inicio();
+  if (atual === telaInicio && (motivoBloqueio() || !operadorValido())) inicio();
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { fecharCamera(); return; }

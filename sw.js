@@ -1,6 +1,7 @@
+/* VERSÃO 1.4 */
 /* Guarda os arquivos do app no celular para abrir sem internet.
    A cada versão nova do app, aumente o número abaixo. */
-const CACHE = 'checklist-app-2';
+const CACHE = 'checklist-app-4';
 const ARQUIVOS = ['./', 'index.html', 'app.js', 'estilo.css', 'jsqr.js', 'manifest.webmanifest',
   'logo.png', 'icone-180.png', 'icone-192.png', 'icone-512.png',
   'chakra.woff2', 'plex400.woff2', 'plex600.woff2'];

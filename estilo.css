@@ -45,5 +45,12 @@ textarea{font-weight:400;font-size:20px}
 .parada{background:#d3344a;color:#fff;border-radius:14px;padding:14px;font-weight:600}
 #visor{position:relative;background:#0a1d13;border-radius:18px;overflow:hidden;aspect-ratio:1}
 #visor video{width:100%;height:100%;object-fit:cover;display:block}
+#visor.foto{aspect-ratio:auto;background:#000}
+#visor.foto video{height:auto;max-height:62vh;object-fit:contain}
+.foto-pronta{width:100%;border-radius:14px;display:block}
+.miniaturas{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.miniaturas img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px;display:block}
+.miniaturas button{min-height:48px;font-size:16px;margin-top:6px;padding:6px}
+.vaga{min-height:92px;display:grid;align-content:center;gap:12px}
 #visor i{position:absolute;inset:16%;border:4px solid #fff;border-radius:18px;pointer-events:none}
 .rodape{position:sticky;bottom:0;background:var(--fundo);padding:10px 0;display:grid;gap:10px}

@@ -1,7 +1,8 @@
+/* VERSÃO 1.4 – 23/12/2026 – com GPS e fotos */
 /* App do operador: lê o QR da máquina, faz o checklist e envia para a planilha.
    Tudo é guardado no celular antes de enviar; nada se perde sem internet. */
 'use strict';
-const VERSAO = '1.1';
+const VERSAO = '1.4';
 const $ = id => document.getElementById(id);
 
 /* ---------- Dados guardados no celular ---------- */
@@ -17,8 +18,10 @@ const S = {
   cfg: guarda.ler('cfg', null),             // listas da planilha
   oper: guarda.ler('oper', null),           // {nome, turno}
   fila: guarda.ler('fila', []),             // checklists ainda não enviados
+  fotos: guarda.ler('fotos', []),           // fotos ainda não enviadas: [{reg, id}]
+  mapa: guarda.ler('mapa', null),           // contornos dos talhões, para achar o local sem internet
   local: guarda.ler('local', null),         // último lugar informado neste celular
-  erroEnvio: ''
+  erroEnvio: '', erroFoto: ''
 };
 let R = null;                               // checklist em andamento
 let trilha = [];                            // telas anteriores, para o botão Voltar
@@ -55,10 +58,12 @@ const btVoltar = () => botao('‹ Voltar', voltar, 'fraco');
 function titulo(t) { $('titulo').textContent = t; }
 
 function pintarPendentes() {
-  const n = S.fila.length;
-  $('pendentes').hidden = !n;
-  $('pendentes').textContent = n ? n + (n === 1 ? ' checklist aguardando envio' : ' checklists aguardando envio') +
-    (S.erroEnvio ? '. ' + S.erroEnvio : '') : '';
+  const n = S.fila.length, f = S.fotos.length, partes = [];
+  if (n) partes.push(n + (n === 1 ? ' checklist' : ' checklists'));
+  if (f) partes.push(f + (f === 1 ? ' foto' : ' fotos'));
+  $('pendentes').hidden = !partes.length;
+  $('pendentes').textContent = partes.length ? partes.join(' e ') + ' aguardando envio' +
+    (n && S.erroEnvio ? '. ' + S.erroEnvio : f && S.erroFoto ? '. ' + S.erroFoto : '') : '';
 }
 
 /* ---------- Turnos ---------- */
@@ -77,8 +82,8 @@ function turnoAgora(d) {
 const operadorValido = () => !!(S.oper && S.oper.nome && S.oper.turno === turnoAgora().chave);
 
 /* ---------- Conversa com a planilha ---------- */
-async function pedir(corpo) {
-  const c = new AbortController(), t = setTimeout(() => c.abort(), 60000);
+async function pedir(corpo, limite) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), limite || 60000);
   try {
     const r = await fetch(S.acesso.url, {
       method: 'POST', body: JSON.stringify(Object.assign({ chave: S.acesso.chave }, corpo)), signal: c.signal
@@ -94,8 +99,14 @@ async function pedir(corpo) {
   } finally { clearTimeout(t); }
 }
 async function baixarListas() {
-  const j = await pedir({ acao: 'config' });
+  const j = await pedir({ acao: 'config', mapa: S.mapa ? S.mapa.v : '' });
   delete j.ok;
+  if (j.mapa) {
+    S.mapa = j.mapa;
+    contornos = null;
+    try { guarda.gravar('mapa', j.mapa); } catch (e) {}
+    delete j.mapa;                          // fica guardado à parte
+  }
   const velhos = (S.cfg && S.cfg.ultimos) || {};
   // o horímetro digitado aqui e ainda não enviado continua valendo
   for (const f in velhos) {
@@ -128,6 +139,32 @@ async function enviarFila() {
   pintarPendentes();
   if (telaFim.pintar) telaFim.pintar();
 }
+/** Envia as fotos dos checklists que já estão na planilha. São pesadas: depois de uma falha, espera antes de tentar de novo. */
+let enviandoFotos = false, esperaFoto = 0;
+async function enviarFotos(agora) {
+  if (enviandoFotos || !S.acesso || (!agora && Date.now() < esperaFoto)) return;
+  enviandoFotos = true;
+  try {
+    for (;;) {
+      const f = S.fotos.find(x => !S.fila.some(r => r.id === x.reg));
+      if (!f) break;
+      const dado = await fotosGuardadas.ler(f.id);
+      if (dado) await pedir({ acao: 'foto', registro: f.reg, foto: f.id, dado }, 240000);
+      S.fotos = S.fotos.filter(x => x !== f);
+      guarda.gravar('fotos', S.fotos);
+      await fotosGuardadas.apagar(f.id).catch(() => {});
+      S.erroFoto = '';
+      esperaFoto = 0;
+      pintarPendentes();
+    }
+  } catch (e) {
+    S.erroFoto = e.rede ? '' : 'Foto: ' + e.message;
+    esperaFoto = Date.now() + (e.rede ? 2 : 30) * 60000;
+  }
+  enviandoFotos = false;
+  pintarPendentes();
+  if (telaFim.pintar) telaFim.pintar();
+}
 async function sincronizar() {
   if (!S.acesso) return;
   await enviarFila();
@@ -136,6 +173,113 @@ async function sincronizar() {
     await baixarListas();
     if (atual === telaBloqueada || (atual === telaInicio && (motivoBloqueio() || !operadorValido()))) inicio();
   } catch (e) { if (!e.rede) { S.erroEnvio = e.message; pintarPendentes(); } }
+  enviarFotos();
+}
+
+/* ---------- Fotos guardadas no celular ---------- */
+/** As fotos são grandes demais para o localStorage; ficam no IndexedDB, como texto. */
+const fotosGuardadas = {
+  abrir() {
+    return this.banco = this.banco || new Promise((ok, falha) => {
+      const p = indexedDB.open('checklist-fotos', 1);
+      p.onupgradeneeded = () => p.result.createObjectStore('fotos');
+      p.onsuccess = () => { p.result.onclose = () => { this.banco = null; }; ok(p.result); };
+      p.onerror = () => { this.banco = null; falha(p.error); };
+    });
+  },
+  async fazer(modo, fn) {
+    const b = await this.abrir();
+    return new Promise((ok, falha) => {
+      let t;
+      try { t = b.transaction('fotos', modo); } catch (e) { this.banco = null; falha(e); return; }
+      const p = fn(t.objectStore('fotos'));
+      t.oncomplete = () => ok(p.result);
+      t.onerror = t.onabort = () => falha(t.error);
+    });
+  },
+  ler(id) { return this.fazer('readonly', s => s.get(id)); },
+  gravar(id, dado) { return this.fazer('readwrite', s => s.put(dado, id)); },
+  apagar(id) { return this.fazer('readwrite', s => s.delete(id)); },
+  /** Ao abrir o app: apaga as fotos de checklists que não chegaram a ser concluídos. */
+  async limpar() {
+    const ids = await this.fazer('readonly', s => s.getAllKeys());
+    for (const id of ids) if (!S.fotos.some(f => f.id === id)) await this.apagar(id);
+  }
+};
+
+/* ---------- GPS ---------- */
+/** Acompanha a posição enquanto o app está na tela. Funciona sem internet, mas a primeira posição demora mais. */
+const gps = { completar: null, vigia: null, ultimas: [], bloqueado: false, avisar: null };
+function ligarGps() {
+  if (gps.vigia !== null || document.hidden || !S.acesso || !S.cfg || !navigator.geolocation) return;
+  gps.vigia = navigator.geolocation.watchPosition(p => {
+    gps.bloqueado = false;
+    const agora = Date.now();
+    gps.ultimas = gps.ultimas.filter(x => agora - x.t < 120000);
+    gps.ultimas.push({ lat: p.coords.latitude, lon: p.coords.longitude, m: p.coords.accuracy, t: agora });
+    if (gps.completar) gps.completar();
+    if (gps.avisar) gps.avisar();
+  }, e => {
+    if (e.code !== 1) return;                // sem sinal: o celular continua tentando
+    gps.bloqueado = true;
+    desligarGps();
+    if (gps.avisar) gps.avisar();
+  }, { enableHighAccuracy: true, maximumAge: 0 });
+}
+function desligarGps() {
+  if (gps.vigia !== null) navigator.geolocation.clearWatch(gps.vigia);
+  gps.vigia = null;
+}
+/** A melhor posição dos últimos 2 minutos. A margem cresce 1,5 m por segundo, porque a pessoa pode ter andado. */
+function posicaoAgora() {
+  const agora = Date.now();
+  let melhor = null;
+  gps.ultimas.forEach(x => {
+    if (agora - x.t > 120000) return;
+    const m = x.m + Math.max(0, agora - x.t - 3000) / 1000 * 1.5;
+    if (!melhor || m <= melhor.m) melhor = { lat: x.lat, lon: x.lon, m };
+  });
+  return melhor;
+}
+function anotarPosicao(reg, p) {
+  if (p) Object.assign(reg, { lat: +p.lat.toFixed(6), lon: +p.lon.toFixed(6), precisao: Math.round(p.m) });
+  else reg.semGps = !navigator.geolocation || gps.bloqueado ? 'Localização bloqueada' : 'Sem sinal de GPS';
+}
+
+/** Contornos em graus, montados uma vez a partir do formato compacto que vem da planilha. */
+let contornos = null;
+function areasDoMapa() {
+  if (contornos) return contornos;
+  return contornos = ((S.mapa && S.mapa.areas) || []).map(([tipo, nome, grupo, fazenda, d]) => {
+    const pts = [];
+    let y = 0, x = 0;
+    for (let i = 0; i < d.length; i += 2) { y += d[i]; x += d[i + 1]; pts.push([y / 1e5, x / 1e5]); }
+    return { pts, local: tipo === 'A' ? { local: nome } : { local: 'Talhão', grupo, talhao: nome, fazenda } };
+  });
+}
+/** Distância em metros até a borda e se o ponto está dentro. */
+function ateArea(pos, pts) {
+  const ky = 111320, kx = ky * Math.cos(pos.lat * Math.PI / 180);
+  const q = pts.map(p => [(p[1] - pos.lon) * kx, (p[0] - pos.lat) * ky]);
+  let dentro = false, menor = Infinity;
+  for (let i = 0, j = q.length - 1; i < q.length; j = i++) {
+    const [x1, y1] = q[j], [x2, y2] = q[i], dx = x2 - x1, dy = y2 - y1;
+    if ((y1 > 0) !== (y2 > 0) && x1 - y1 * dx / dy > 0) dentro = !dentro;
+    const c = dx * dx + dy * dy, t = c ? Math.max(0, Math.min(1, -(x1 * dx + y1 * dy) / c)) : 0;
+    menor = Math.min(menor, Math.hypot(x1 + t * dx, y1 + t * dy));
+  }
+  return { dentro, d: dentro ? 0 : menor };
+}
+/**
+ * Lugares possíveis, do mais perto para o mais longe. certo = só um lugar cabe na margem e o ponto está dentro dele.
+ * A margem é 1,5 vez a precisão do celular, com 15 m no mínimo; com precisão pior que 60 m nada é dado como certo.
+ */
+function lugares(pos) {
+  if (!pos || pos.m > 150) return { certo: null, lista: [] };
+  const margem = Math.max(15, pos.m * 1.5);
+  const l = areasDoMapa().map(a => Object.assign({ local: a.local }, ateArea(pos, a.pts)))
+    .filter(a => a.d <= margem).sort((a, b) => a.d - b.d);
+  return { certo: l.length === 1 && l[0].dentro && pos.m <= 60 ? l[0].local : null, lista: l.slice(0, 3).map(a => a.local) };
 }
 
 /* ---------- Câmera ---------- */
@@ -150,23 +294,25 @@ function fecharCamera() {
   fluxo = null;
   video.srcObject = null;
 }
+/** Com paraFoto, só mostra a imagem e chama aoLer() quando ela está pronta. */
 /** Mostra a câmera dentro de "caixa" e chama aoLer(texto). aoLer devolve uma mensagem se o QR não servir. */
-async function abrirCamera(caixa, aoLer) {
+async function abrirCamera(caixa, aoLer, paraFoto) {
   fecharCamera();
   const meu = pedido;
-  const visor = el('div', { id: 'visor' }, video, el('i'));
+  const visor = el('div', { id: 'visor', class: paraFoto ? 'foto' : '' }, video, paraFoto ? null : el('i'));
   const msg = el('p', { class: 'erro' });
   video.hidden = false;
   caixa.replaceChildren(visor, msg);
   try {
     if (!navigator.mediaDevices) throw new Error('este navegador não libera a câmera');
     const novo = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }
+      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: paraFoto ? 1920 : 1280 } }
     });
     if (meu !== pedido) { novo.getTracks().forEach(t => t.stop()); return; }
     fluxo = novo;
     video.srcObject = novo;
     await video.play();
+    if (paraFoto) { if (meu === pedido) aoLer(); return; }
     lendo = true;
     (function procurar() {
       if (!lendo || meu !== pedido) return;
@@ -189,7 +335,7 @@ async function abrirCamera(caixa, aoLer) {
     caixa.replaceChildren(
       el('p', { class: 'erro' }, e.name === 'NotAllowedError' ? 'A câmera está bloqueada. Toque no botão e depois em Permitir.'
         : 'A câmera não abriu: ' + e.message),
-      botao('Abrir a câmera', () => abrirCamera(caixa, aoLer), 'cheio'));
+      botao('Abrir a câmera', () => abrirCamera(caixa, aoLer, paraFoto), 'cheio'));
   }
 }
 
@@ -282,7 +428,8 @@ function telaBloqueada() {
 
 /* ---------- Início ---------- */
 function inicio() {
-  R = null; trilha = []; atual = null; telaFim.pintar = null;
+  R = null; trilha = []; atual = null; telaFim.pintar = null; gps.avisar = null;
+  ligarGps();
   mostrar(!S.acesso || !S.cfg ? telaInstalar : motivoBloqueio() ? telaBloqueada : operadorValido() ? telaInicio : telaOperador);
 }
 function telaInicio() {
@@ -292,9 +439,18 @@ function telaInicio() {
   return [
     el('div', { class: 'cartao quem' }, el('div', {}, 'Operador', el('b', {}, S.oper.nome)),
       botao('Não sou eu', () => mostrar(telaOperador), 'fraco')),
-    avisoLicenca(), el('h2', {}, 'Aponte para o QR da máquina'), caixa,
+    avisoLicenca(), avisoGps(), el('h2', {}, 'Aponte para o QR da máquina'), caixa,
     botao('QR estragado? Digite a frota', () => mostrar(telaDigitar), 'fraco')
   ];
+}
+function avisoGps() {
+  const p = el('p', { class: 'erro' });
+  gps.avisar = () => {
+    p.hidden = !gps.bloqueado;
+    p.textContent = 'A localização está bloqueada. Libere nas configurações do celular e abra o app de novo. O checklist funciona sem ela.';
+  };
+  gps.avisar();
+  return p;
 }
 const acharFrota = n => S.cfg.frotas.find(f => f[0] === n);
 /** Devolve a mensagem de erro, ou vazio quando abriu a máquina. */
@@ -304,6 +460,7 @@ function abrirMaquina(n) {
   if (f[5]) return 'A frota ' + n + ' está fora do limite do contrato. Avise o escritório.';
   if (f[2]) return 'A frota ' + n + ' é um implemento. Leia o QR do trator.';
   if (!S.cfg.categorias.some(c => c.nome === f[1])) return 'A frota ' + n + ' está sem categoria. Avise o escritório.';
+  gps.avisar = null;
   R = { frota: n, categoria: f[1], descricao: f[4], cat: S.cfg.categorias.find(c => c.nome === f[1]) };
   if (navigator.vibrate) navigator.vibrate(100);
   mostrar(telaMaquina);
@@ -341,7 +498,7 @@ function telaMaquina() {
 }
 /** Começa do zero as respostas, mantendo só a máquina. */
 function limpar(tipo) {
-  R = { frota: R.frota, categoria: R.categoria, descricao: R.descricao, cat: R.cat, tipo, itens: [], itensImpl: [] };
+  R = { frota: R.frota, categoria: R.categoria, descricao: R.descricao, cat: R.cat, tipo, itens: [], itensImpl: [], fotos: [] };
 }
 // guarda a categoria do começo: uma atualização das listas não muda o checklist no meio
 const categoria = () => R.cat;
@@ -370,7 +527,10 @@ function telaHorimetro() {
   const i = el('input', { class: 'numero', inputMode: 'decimal', maxLength: 12, autocomplete: 'off', value: R.horTxt || '' });
   i.setAttribute('aria-label', un + ' atual');
   const aviso = el('div');
-  const seguir = v => { R.hor = v; R.horTxt = i.value; mostrar(telaLocal); };
+  const seguir = v => { R.hor = v; R.horTxt = i.value;
+    const certo = lugares(posicaoAgora()).certo;
+    if (certo) ficouEm(certo, true); else mostrar(telaLocal);
+  };
   i.oninput = () => aviso.replaceChildren();
   return [cabecaMaquina(), el('h2', {}, un === 'Km' ? 'Quantos Km no painel?' : 'Quanto está no horímetro?'), i,
     ult ? el('p', { class: 'dica' }, 'Último: ' + nBR(ult[0])) : null, aviso,
@@ -389,16 +549,40 @@ function telaHorimetro() {
 /* ---------- Local ---------- */
 const textoLocal = l => l.talhao === 'Não cadastrado' ? 'Talhão não cadastrado' + (l.localRef ? ', ' + l.localRef : '')
   : l.talhao ? 'Talhão ' + l.talhao : l.local;
-function ficouEm(l) {
+function ficouEm(l, peloGps) {
+  gps.avisar = null;
+  R.peloGps = !!peloGps;
   Object.assign(R, { local: '', grupo: '', talhao: '', fazenda: '', localRef: '' }, l);
   S.local = { local: R.local, grupo: R.grupo, talhao: R.talhao, fazenda: R.fazenda, localRef: R.localRef };
   guarda.gravar('local', S.local);
   mostrar(telaEstado);
 }
+/** Sugestões do GPS. O espaço fica reservado, para os outros botões não saírem do lugar quando a posição chegar. */
+function vagaDoGps() {
+  if (!areasDoMapa().length || !navigator.geolocation) return null;
+  const vaga = el('div', { class: 'vaga' });
+  let mostrou = false;
+  gps.avisar = () => {
+    if (mostrou) return;
+    const p = posicaoAgora(), l = lugares(p).lista;
+    if (l.length) {
+      mostrou = true;
+      // só uma sugestão se a tela já estava aberta
+      vaga.replaceChildren(...(vaga.isConnected ? l.slice(0, 1) : l).map((x, i) =>
+        botao(textoLocal(x), () => ficouEm(x), i ? '' : 'cheio', i ? 'Também está perto' : 'O GPS indica aqui. Confira')));
+      return;
+    }
+    vaga.replaceChildren(el('p', { class: 'dica' }, gps.bloqueado ? 'A localização está bloqueada neste celular. Escolha abaixo.'
+      : p && p.m <= 150 ? 'O GPS não achou nenhum talhão aqui. Escolha abaixo.' : 'Procurando o lugar pelo GPS. Se preferir, escolha abaixo.'));
+  };
+  gps.avisar();
+  return vaga;
+}
 function telaLocal() {
   titulo('Local');
-  return [el('h2', {}, 'Onde a máquina está?'),
-    S.local ? botao(textoLocal(S.local), () => ficouEm(S.local), 'cheio', 'Mesmo lugar da última vez') : null,
+  const vaga = vagaDoGps();
+  return [el('h2', {}, 'Onde a máquina está?'), vaga,
+    S.local ? botao(textoLocal(S.local), () => ficouEm(S.local), vaga ? '' : 'cheio', 'Mesmo lugar da última vez') : null,
     botao('Talhão', () => mostrar(telaGrupo)),
     S.cfg.apoio.map(a => botao(a[0], () => ficouEm({ local: a[0] }), '', a[1])), btVoltar()];
 }
@@ -427,7 +611,10 @@ function telaNaoCad() {
 /* ---------- Estado da máquina ---------- */
 function telaEstado() {
   titulo('Estado da máquina');
-  return [cabecaMaquina(), el('h2', {}, 'Como está a máquina?'),
+  return [cabecaMaquina(),
+    R.peloGps ? el('div', { class: 'cartao quem' }, el('div', {}, 'Local, pelo GPS', el('b', {}, textoLocal(R))),
+      botao('Não é aqui', () => mostrar(telaLocal), 'fraco')) : null,
+    el('h2', {}, 'Como está a máquina?'),
     botao('✔ Tudo OK', () => { R.tudoOk = 'Sim'; R.itens = []; R.pode = 'Sim'; depoisDaMaquina(); }, 'cheio'),
     botao('Marcar o que tem problema', () => { R.tudoOk = 'Não'; mostrar(telaItens); }, 'meio'), btVoltar()];
 }
@@ -525,6 +712,59 @@ function resumo() {
   return [categoria().un + ': ' + nBR(R.hor), textoLocal(R), n ? n + (n === 1 ? ' problema marcado' : ' problemas marcados') : 'Tudo OK',
     R.impl === 'Sim' ? 'Implemento ' + R.implFrota : ''].filter(Boolean);
 }
+/** Foto só quando há algo crítico: máquina parada ou aviso de quebra. */
+const MAX_FOTOS = 3;
+const pedeFoto = () => R.tipo === 'Quebra' || vaiParar();
+function blocoFotos() {
+  if (!pedeFoto()) return null;
+  const n = R.fotos.length;
+  return [n ? el('div', { class: 'miniaturas' }, R.fotos.map(f => el('div', {}, el('img', { src: f.dado, alt: 'Foto do problema' }),
+    botao('Apagar', () => { R.fotos = R.fotos.filter(x => x !== f); fotosGuardadas.apagar(f.id).catch(() => {}); desenhar(); }, 'fraco')))) : null,
+  n < MAX_FOTOS ? botao(n ? 'Mais uma foto' : 'Tirar foto do problema', () => mostrar(telaFoto), 'meio', n ? '' : 'Opcional') : null];
+}
+function telaFoto() {
+  titulo('Foto do problema');
+  const caixa = el('div'), erro = el('p', { class: 'erro' });
+  const b = botao('Tirar a foto', () => {
+    const dado = fotografar();
+    if (!dado) { erro.textContent = 'A foto não saiu. Tente de novo.'; return; }
+    mostrar(() => telaConferirFoto(dado), true);
+  }, 'cheio');
+  b.disabled = true;
+  abrirCamera(caixa, () => { b.disabled = false; }, true);
+  return [el('h2', {}, 'Mostre o problema de perto'), caixa, erro, b, btVoltar()];
+}
+/** Quadro atual da câmera em JPEG, com no máximo 1280 pontos no lado maior, para gastar pouca internet. */
+function fotografar() {
+  const l = video.videoWidth, a = video.videoHeight;
+  if (!l || !a) return '';
+  const k = Math.min(1, 1280 / Math.max(l, a)), q = document.createElement('canvas');
+  q.width = Math.round(l * k);
+  q.height = Math.round(a * k);
+  q.getContext('2d').drawImage(video, 0, 0, q.width, q.height);
+  const d = q.toDataURL('image/jpeg', 0.72);
+  return /^data:image\/jpeg/.test(d) ? d : '';
+}
+function telaConferirFoto(dado) {
+  titulo('Foto do problema');
+  const erro = el('p', { class: 'erro' });
+  let usando = false;
+  return [el('h2', {}, 'A foto ficou boa?'), el('img', { class: 'foto-pronta', src: dado, alt: 'Foto tirada agora' }), erro,
+    botao('Usar esta foto', async () => {
+      if (usando) return;
+      usando = true;
+      const f = { id: novoId(), dado }, r = R, tela = atual;
+      try { await fotosGuardadas.gravar(f.id, dado); } catch (e) {
+        usando = false;
+        erro.textContent = 'O celular não conseguiu guardar a foto. Volte e envie sem ela.';
+        return;
+      }
+      if (R !== r || atual !== tela) { fotosGuardadas.apagar(f.id).catch(() => {}); return; }   // saiu da tela enquanto guardava
+      R.fotos.push(f);
+      voltar();
+    }, 'cheio'),
+    botao('Tirar outra', () => mostrar(telaFoto, true), 'meio'), btVoltar()];
+}
 function telaObs() {
   titulo('Conferir e enviar');
   const o = el('textarea', { rows: 3, maxLength: 500, value: R.obs || '' });
@@ -532,7 +772,7 @@ function telaObs() {
   o.oninput = () => { R.obs = o.value; };
   return [cabecaMaquina(), el('div', { class: 'cartao' }, resumo().map(t => el('p', {}, t))),
     vaiParar() ? el('div', { class: 'parada' }, 'A máquina vai ficar como PARADA e a oficina será avisada.') : null,
-    el('p', { class: 'dica' }, 'Quer escrever alguma coisa? (opcional)'), o,
+    el('p', { class: 'dica' }, 'Quer escrever alguma coisa? (opcional)'), o, blocoFotos(),
     botao('Enviar', concluir, vaiParar() ? 'ruim' : 'cheio'), btVoltar()];
 }
 function novoId() {
@@ -549,9 +789,21 @@ function concluir() {
     tudoOk: R.tudoOk, itens: R.itens, pode: R.pode, impl: R.impl, implFrota: R.implFrota, implTipo: R.implTipo,
     itensImpl: R.itensImpl, motivo: R.motivo, parou: R.parou, obs: (R.obs || '').trim(), versao: VERSAO
   };
+  const fotos = pedeFoto() ? R.fotos.map(f => ({ reg: R.id, id: f.id })) : [];
+  if (fotos.length) reg.fotos = fotos.map(f => f.id);
+  const pos = posicaoAgora();
+  anotarPosicao(reg, pos);
+  if (quebra) {
+    const certo = lugares(pos).certo;
+    if (certo) Object.assign(reg, { local: '', grupo: '', talhao: '', fazenda: '', localRef: '' }, certo, { localGps: true });
+  }
+  const fotosAntes = S.fotos;
   S.fila.push(reg);
-  try { guarda.gravar('fila', S.fila); } catch (e) {
+  S.fotos = S.fotos.concat(fotos);
+  try { guarda.gravar('fotos', S.fotos); guarda.gravar('fila', S.fila); } catch (e) {
     S.fila.pop();
+    S.fotos = fotosAntes;
+    try { guarda.gravar('fotos', S.fotos); } catch (e2) {}
     R.id = '';
     $('tela').prepend(el('p', { class: 'erro' }, 'O celular está sem espaço e não guardou o checklist. Avise o escritório.'));
     scrollTo(0, 0);
@@ -562,16 +814,40 @@ function concluir() {
   telaFim.parada = vaiParar() || quebra;
   trilha = []; atual = null;
   mostrar(telaFim);
-  enviarFila();
+  if (pos || gps.bloqueado || !navigator.geolocation) enviarTudo(); else esperarPosicao(reg, quebra);
+}
+const enviarTudo = () => enviarFila().then(() => enviarFotos());
+/** O GPS ainda não respondeu: espera até 8 segundos antes de enviar. Sem internet, completa o registro em até 2 minutos. */
+function esperarPosicao(reg, quebra) {
+  let enviou = false;
+  const enviar = () => { if (!enviou) { enviou = true; enviarTudo(); } };
+  const parar = () => { if (gps.completar === chegou) gps.completar = null; };
+  const chegou = () => {
+    const p = posicaoAgora();
+    if (!p) return;
+    parar();
+    if (S.fila.includes(reg) && !enviando) {
+      delete reg.semGps;
+      anotarPosicao(reg, p);
+      const certo = quebra ? lugares(p).certo : null;
+      if (certo) Object.assign(reg, { local: '', grupo: '', talhao: '', fazenda: '', localRef: '' }, certo, { localGps: true });
+      try { guarda.gravar('fila', S.fila); } catch (e) {}
+    }
+    enviar();
+  };
+  gps.completar = chegou;
+  setTimeout(enviar, 8000);
+  setTimeout(parar, 120000);
 }
 function telaFim() {
   titulo('Pronto');
   const caixa = el('div', { class: 'cartao fim' });
   telaFim.pintar = () => {
-    const falta = S.fila.some(r => r.id === telaFim.id);
+    const falta = S.fila.some(r => r.id === telaFim.id), faltaFoto = !falta && S.fotos.some(f => f.reg === telaFim.id);
     caixa.replaceChildren(...[
       el('div', { class: 'sinal' }, '✔'), el('h2', {}, falta ? 'Guardado no celular' : 'Enviado!'),
       el('p', {}, falta ? 'Será enviado sozinho quando houver internet.' : 'O checklist já está na planilha.'),
+      faltaFoto ? el('p', { class: 'dica' }, 'A foto está indo. Se a internet cair, ela é enviada depois.') : null,
       telaFim.parada ? el('br') : null,
       telaFim.parada ? el('p', falta ? { class: 'parada' } : {}, falta ? 'A oficina ainda NÃO foi avisada.' : 'A oficina já foi avisada.') : null
     ].filter(Boolean));
@@ -591,7 +867,9 @@ function telaMenu() {
       try {
         await enviarFila();
         await baixarListas();
-        msg.textContent = S.fila.length ? 'Ainda há checklists para enviar. ' + S.erroEnvio : 'Tudo enviado e listas atualizadas.';
+        await enviarFotos(true);
+        msg.textContent = S.fila.length ? 'Ainda há checklists para enviar. ' + S.erroEnvio
+          : S.fotos.length ? 'Ainda há fotos para enviar. ' + S.erroFoto : 'Tudo enviado e listas atualizadas.';
       } catch (e) { msg.textContent = e.rede ? 'Sem internet agora. O app tenta de novo sozinho.' : e.message; }
     }), msg,
     botao('Tema claro ou escuro', () => { guarda.gravar('noite', document.body.classList.toggle('noite')); }),
@@ -612,12 +890,14 @@ function conferirTurno() {
   if (atual === telaInicio && (motivoBloqueio() || !operadorValido())) inicio();
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { fecharCamera(); return; }
+  if (document.hidden) { fecharCamera(); desligarGps(); return; }
+  ligarGps();
+  if (atual === telaFoto && !fluxo) desenhar();
   if (atual === telaInicio || atual === telaInstalar) { conferirTurno(); if (!fluxo) desenhar(); }
   sincronizar();
 });
 addEventListener('online', sincronizar);
-setInterval(() => { conferirTurno(); if (S.fila.length) enviarFila(); }, 30000);
+setInterval(() => { conferirTurno(); if (S.fila.length) enviarTudo(); else if (S.fotos.length) enviarFotos(); }, 30000);
 
 if ('serviceWorker' in navigator) {
   const tinha = !!navigator.serviceWorker.controller;
@@ -627,3 +907,4 @@ if ('serviceWorker' in navigator) {
 }
 inicio();
 sincronizar();
+fotosGuardadas.limpar().catch(() => {});
